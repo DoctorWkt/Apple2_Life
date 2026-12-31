@@ -9,7 +9,7 @@ I had a go at this way back in 1987 with a friend,
 Anthony Wesley, and we were able to achieve an average of 0.73s/screen
 on this test image, [MOIRE](moire.png):
 
-![Alt text](moire.png)
+![Alt text](moire.png) -> ![Alt text](moire.gif)
 
 Our early versions, Life 1 to Life 12 can be found on these disk images:
 
