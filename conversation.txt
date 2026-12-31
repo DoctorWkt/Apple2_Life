@@ -1,0 +1,812 @@
+Here is my conversation with Claude.
+
+I'm writing a 6502 assembly program to play Conway's game of life on an Apple 2. I want it to run as fast as possible. Right now I'm using several lookup tables. I have written proof of concept code. Can you team with me to improve the code.
+
+Happy to. Paste your code in (or attach the source file), and tell me:
+
+Machine: II/II+, IIe, IIc or IIgs? Can I use 65C02 instructions?
+Display: lo-res (40×48), hi-res or text? How big is the Life grid, and do the edges wrap?
+Speed now: roughly how many generations per second, and what do your lookup tables map?
+Constraints: which assembler, and how much memory can I spend on tables and unrolled code?
+Typical patterns: dense random soup, or mostly sparse things like gliders and guns? This affects which algorithm wins.
+
+These are the main approaches we'd be choosing between:
+
+Sliding column sums. For each column, add the three vertical cells once, then keep a running total of three columns. If that 3×3 total (including the centre) is 3, the cell is alive. If it's 4, the cell stays as it is. Otherwise it's dead. This does steady work whatever the pattern.
+Change list with stored neighbour counts. Each cell byte holds its state and neighbour count, and you only revisit cells near last generation's changes. It's usually much faster on sparse boards, but the bookkeeping can make it slower on busy ones.
+Display-aware tables. In lo-res, each screen byte holds two vertically stacked cells, so it can pay to compute both at once and write the byte once.
+
+Once the algorithm is settled, we can tune the inner loop with zero page, unrolling and maybe self-modifying code, counting cycles as we go. At about 1.02 MHz, a 40×48 board at 50 cycles per cell would run at roughly 10 generations per second. That's a yardstick to compare your code against, not a promise.
+
+Sure. I will create a text file with the current assembly code in it, and with my comments on how it works. This will take a few minutes.
+
+Sounds good. Include whatever you know about the questions above, especially the machine, display mode and assembler. Rough notes are fine, and so is anything you already suspect is slow.
+
+z
+
+Here is the code that I have at the moment.
+
+This is a good design, and much quicker than my rough yardstick. By my count the two halves take 81 cycles for six cells, or 13.5 per cell, assuming no page crossings and not counting loading, storing or looping.
+
+A likely bug
+
+The second mask is #$38, which keeps bits 3, 4 and 5. For cells 4, 5 and 6 you want #$70. As written, bit 3 gets ORed from both lookups and bit 6 is lost. Check that your big table puts the upper results in bits 4–6 to match.
+
+Comments to check against your table generator
+
+LUT2 needs to shift TOP bits 0–2 left by 5, not right.
+LUT4 needs TOP bits 3–4, moved down to bits 0–1. "Leaving the low 2 bits" would give bits 0–1 again.
+In HITHREE, the high byte takes 5 BOT + 2 TOP bits, and the low byte takes 5 MID + 3 TOP. The comments have 3 and 2 swapped.
+
+Speedups
+
+Replace LUT1 with a mask. This saves 2 cycles:
+LOTHREE lda MID        ; 3
+        and #$1F       ; 2
+        ldy TOP        ; 3
+        ora LUT2,y     ; 4
+        sta ADDR+1     ; 4
+Page-align all the LUTs (align 256 in DASM), so indexed reads never pay the extra cycle.
+Run the routine from zero page, if you can free up the space (save and restore what you borrow). Each of the four patching stores drops from 4 cycles to 3, as does any other write into the code.
+In zero page, TOP, MID and BOT could also be immediate operands (ldy #0), saving a cycle per load. This only pays off if whatever produces those bytes can write them straight into the code.
+
+What matters most next
+
+The inner lookup is already tight, so the bigger costs are probably around it. To design that part, I need to know:
+
+Edge cells: how do you plan to get bits 0 and 7? One option is to store six live cells per byte in bits 1–6, with bits 0 and 7 as copies of the neighbouring bytes' edge cells. The lookup stays as it is, but the copies need updating each generation.
+Display: are these bytes screen memory or a separate buffer? Hi-res shows only 7 pixels per byte and lo-res stacks two cells per byte, so neither matches this layout directly. Converting could cost more than computing the cells.
+Memory map: where do the 1K table pieces sit, and which screen pages do they need to avoid?
+
+If you send the code that generates the tables, or describe the byte layout, I can check it against these masks. After that we can write the row loop together.
+
+Yes I want to target the first Apple 2 HIRES screen. What I was going to was copy bit 0 from the next byte on each row into bit 7 of the TOP, MID and BOT bytes, so that the code I showed you has all seven bits with cells in it. I was going to have NEXTTOP, NEXTMID and NEXTBOT zero page locations for these next bytes. I was also thinking of having LASTTOP, LASTMID and LASTBOT zero page locations. Each time we move up a byte, these get shuffled down and the bits get copied into bit 7.
+
+That works for cells 1–6, and it suits hi-res well: your $0E and $70 masks fill bits 1–6 and leave the palette bit clear. Two things need handling.
+
+1. LAST must hold old values
+
+If you update the screen in place, column by column, then by the time you reach a column, the one to its left already holds the new generation. Reading LAST from the screen would give wrong results. As you process each column, save its original bytes in a 192-byte buffer, and load LAST from that. NEXT can come straight from the screen. Keeping the old bytes in zero page as you move up already covers the rows you've just overwritten.
+
+2. Bit 0 needs its own lookup
+
+Its neighbours are LAST bit 6 and current bits 0 and 1. For each row, build a small window byte:
+
+        lda LASTTOP   ; 3
+        asl           ; 2
+        asl           ; 2  carry = LAST bit 6
+        lda TOP       ; 3
+        rol           ; 2  bits 0-2 = LAST6, cur0, cur1
+        sta WTOP      ; 3
+
+Moving up a row, you shuffle WTOP, WMID and WBOT like the others, so only one new window is built each time.
+
+The three windows give 9 bits, so a 512-byte table can return the new bit 0 directly. A few 256-byte tables would assemble the index, much as you do now. I estimate 35–40 cycles, plus the window building.
+
+Filling bit 7
+
+With a 256-byte table where BIT7[x] is $80 if x is odd and 0 otherwise:
+
+        ldx NEXTTOP   ; 3
+        lda BIT7,x    ; 4
+        ora CURTOP    ; 3  raw screen byte, bit 7 assumed clear
+        sta TOP       ; 3
+
+Speed expectations
+
+The screen is 40 × 192 bytes, or 7,680. At 81 cycles each, the main lookups alone take about 0.6 seconds per generation. With bit 0, shuffling and loops, I'd guess 1.5 seconds. To go much faster we'd need to skip empty or unchanged areas, or use a smaller playfield.
+
+Next step
+
+I suggest one unrolled routine per column: 192 row blocks with screen addresses built in. That avoids calculating hi-res's awkward row addresses at run time. It's large, so a script or DASM macros should generate it, and it has to fit around your 32K table.
+
+Should the edges wrap, or is everything off-screen dead? That decides what LAST and NEXT are for the first and last columns, and what goes above and below the screen. Once you've chosen, I can draft the column loop.
+
+I'm running the Claude desktop app on Linux. Can you tell me how I can share a folder with you so we can work on the code there?
+
+I'm afraid folder sharing isn't available on the free plan. Working with files on your own computer needs a paid plan, and no setting will turn it on without one.
+
+We can still work on the code together here:
+
+Attach files: send me your latest .asm source and any table generator scripts. I'll edit them and send complete files back for you to save into your project folder. Attach the current version again whenever you've changed it on your side.
+Use GitHub: if the project is in a GitHub repository, or you're happy to put it in one, give me the owner/repo name and I can try to add it to this session. I'd work on a copy in the cloud, not the folder on your computer.
+
+For now, attaching files is probably simplest. The most useful thing to send next is the code that generates your lookup tables, along with your choice of wrapping or dead edges.
+
+I was definitely thinking of dead edges. I was also thinking of using self-modifying code to load/store bytes from the HIRES screen. The idea of keeping a 1-row buffer is good. I do want to add empty row detection, but I want to get the above code working first and then improve its performance later. 
+
+The small LUT tables should be easy to generate from the code comments. I want to use these areas for the big lookup table: $4000 to $8FFF and the language card addresses $D000
+to $FFFF as this allows DOS3.3 to stay intact. This mainly affects LUT4 and LUT8.
+
+Those two areas fit exactly: $4000–$8FFF holds 20 of the 1K pieces and $D000–$FFFF holds 12, making 32.
+
+Which tables set the placement
+
+It's LUT3 and LUT5 that choose the 1K piece. LUT4 and LUT8 only add TOP bits within it, so the memory layout doesn't change them. In DASM:
+
+        align 256
+LUT3                    ; indexed by BOT, uses bits 0-4
+        repeat 8
+        .byte $40,$44,$48,$4C,$50,$54,$58,$5C
+        .byte $60,$64,$68,$6C,$70,$74,$78,$7C
+        .byte $80,$84,$88,$8C,$D0,$D4,$D8,$DC
+        .byte $E0,$E4,$E8,$EC,$F0,$F4,$F8,$FC
+        repend
+
+LUT5 uses the same 32 values in the same order, each repeated 8 times in a row, so that BOT bits 3–7 pick the piece.
+
+Language card
+
+To fill it, do lda $C083 twice, which lets you read and write the RAM. Switch back to ROM with lda $C082. While the RAM is switched in, you can't call Monitor or BASIC ROM routines.
+DOS 3.3 survives, but any BASIC loaded into the card will be overwritten.
+Your table will cover the CPU vectors at $FFFA–$FFFF. Keep interrupts off, and don't rely on Reset behaving normally until you've tested it on your machine.
+
+A correction on unrolling
+
+My idea of 192 unrolled row blocks won't fit: with tables at $4000 and DOS at the top, there isn't room for that much code. Your self-modifying approach is better. Loop over the rows, patch each screen address from a row address table, and index by column with X. The same row table serves loads and stores.
+
+Buffer and dead edges
+
+Since you move up a column at a time, the buffer is one column of 192 bytes. Clear it before column 0, use zero for NEXT at column 39, and feed in zero rows below the bottom and above the top.
+
+For the first working version, I can write the whole thing: the small tables, a big table generator, the bit-0 lookup and the column loop. I'd assemble it and check its output against a simple reference Life program before you try it. Should I go ahead? If your generator for the big table already exists, attach it and I'll match its layout.
+
+I have written a Perl program to make the big lookup table. However, the code that I showed you is an improved version of my assembly code, and I have not modified my Perl code to match it yet. 
+Yes, could you write the first version on the assumption that I can write the code to generate the big lookup table and the eight small lookup tables. I will then send you the lookup table generation code.
+
+I'll write it now, and test it in an emulator with stand-in tables of my own.
+
+I've written the first version, life.asm. It assembles with DASM, and in a 6502 emulator with stand-in tables it matched a simple reference Life program cell for cell. I ran three generations each of random screens and an R-pentomino.
+
+Speed: 1.9 seconds per generation, whatever is on screen. That's slower than my 1.5-second guess, but it's a working baseline to improve.
+
+Your table generators
+
+The comment block at the top of life.asm defines all eight small tables and the big table layout. Put the small ones in tables.asm, each page-aligned and labelled LUT1 to LUT8. In each big table byte, the three results go in bits 1–3 and again in bits 4–6.
+
+Changes from your code
+
+The second mask is now #$70.
+Each row is loaded once, with bit 7 filled in, then moved down as you go up the column. So the NEXT and LAST zero page bytes aren't needed.
+It also uses $FA–$FE in zero page.
+The bit 0 lookup tables are built by DASM, so you don't need to generate them.
+
+Loading it under DOS 3.3
+
+Split your big table into a 12K file (the $D000–$FFFF part) and a 20K file (the $4000–$8FFF part). The order matters, because the temporary copy overlaps $4000:
+
+BLOAD LIFE,A$800
+BLOAD TABLEHI,A$2000
+CALL 2051
+BLOAD TABLELO,A$4000
+CALL 2048
+
+CALL 2051 copies the 12K into the language card. CALL 2048 clears the screen, draws an R-pentomino and runs until you press a key.
+
+The program ends at $1CC1, just below the screen. I haven't tested it on real hardware or under DOS, and the emulator didn't simulate language card bank switching, so check that part first.
+
+Send your Perl when it's ready and I'll check its output against this layout.
+
+Life
+ASM
+
+Could you write a C program to generate the 12K and 20K tables and save them with the names that you suggested above.
+
+gentables.c writes TABLELO (20K) and TABLEHI (12K). I compiled and ran it, and both files match byte for byte the stand-in tables that passed the emulator tests.
+
+cc -O2 -Wall -o gentables gentables.c && ./gentables
+
+Both files are raw bytes with no DOS header, so give the load address when you copy them to a disk image. With AppleCommander, for example, it looks like this (assuming your jar is ac.jar):
+
+java -jar ac.jar -p disk.dsk TABLEHI B 0x2000 < TABLEHI
+java -jar ac.jar -p disk.dsk TABLELO B 0x4000 < TABLELO
+java -jar ac.jar -p disk.dsk LIFE B 0x800 < life.bin
+
+You'll still need tables.asm for the eight small tables before life.asm will assemble.
+
+Gentables
+Code
+·C
+genluts
+118 lines
+
+Here is my C code to make the eight LUT tables. Is it OK?
+
+Yes, it's OK. All eight tables have the right values: I ran your program, assembled its output with life.asm and reran the emulator tests with no mismatches. DASM accepts the 0x style of hex.
+
+One fix is needed: each table should start on a page boundary. Without that, it still gives correct results, but some indexed reads take an extra cycle. Add an align to each of the eight label lines in your program, like this:
+
+c
+  printf("        align 256\nLUT1 dc.b ");
+
+Do the same for LUT2 to LUT8. The leading spaces matter, because DASM treats a word in the first column as a label. I tested the output with these lines added.
+
+Then generate the file and assemble:
+
+cc -Wall -o genluts genluts.c && ./genluts > tables.asm
+dasm life.asm -f3 -olife.bin
+
+With that and gentables.c, you have everything needed to build and try it. If you later want to shorten genluts.c, the eight printing loops could become one function that takes the table and its number, but there's no need for it to work.
+
+OK, I have it all working on a Linapple Apple 2 emulator. You gave me the five commands to load the LIFE binary and the tables, move them and run the program. I tried to make it an Applesoft program, but it crashed when I ran it. Here is the code that I wrote.
+10  PRINT  CHR$(4);"BLOAD LIFE,A$800"
+20  PRINT  CHR$(4);"BLOAD TABLEHI,A$2000"
+30  CALL 2051
+40  PRINT  CHR$(4);"BLOAD TABLELO",A$4000"
+
+Thought for 8s
+
+Finding a misplaced quote in a BASIC line.
+
+Checking a memory address clash in the loader.
+
+Great news that it's working.
+
+The crash happens because Applesoft programs live at $801, so line 10 loads LIFE right on top of the program that's running. Typing the commands by hand works because no BASIC program needs to survive.
+
+The easiest fix is a DOS EXEC file, which types the commands for you from disk. This program creates one called GO:
+
+10 D$ = CHR$(4)
+20 PRINT D$;"OPEN GO"
+30 PRINT D$;"WRITE GO"
+40 PRINT "BLOAD LIFE,A$800"
+50 PRINT "BLOAD TABLEHI,A$2000"
+60 PRINT "CALL 2051"
+70 PRINT "BLOAD TABLELO,A$4000"
+80 PRINT "CALL 2048"
+90 PRINT D$;"CLOSE GO"
+
+RUN it once, and from then on just type:
+
+EXEC GO
+
+When you press a key to stop Life, type FP before entering or loading another BASIC program, because LIFE has overwritten BASIC's program area.
+
+Your line 40 also has an extra quote after TABLELO, which would cause a syntax error. It should be "BLOAD TABLELO,A$4000".
+
+life
+356 lines
+
+I started to add some more comments to the code, so I can understand it better. Can you explain how the code works that calculates the next state of cell 0 in the MID byte. I've attached the new version of life.asm, which I am calling life.s now.
+
+Cell 0 is bit 0 of MID. The two main lookups can't handle it, because one of its neighbouring columns is in the byte to the left.
+
+1. The three windows
+
+To find the next state of cell 0, you need three columns from each of three rows. LOADROW collects each row's three bits:
+
+	lda BUF,y	; old left byte
+	asl
+	asl		; its bit 6 is now in carry
+	lda HGR,x	; current byte
+	...
+	rol		; shift left, carry comes in at bit 0
+	sta WTOP
+
+This gives:
+
+bit:        2       1       0
+         cur 1   cur 0   left 6
+
+Bit 1 is cell 0's own column, with its neighbours on either side. The higher bits are leftovers that get ignored. BUF is needed because the left column on screen has already been overwritten with the new generation.
+
+2. A 9-bit table index
+
+WTOP, WMID and WBOT each supply three bits:
+
+index bit:  8 7 6    5 4 3    2 1 0
+            WBOT     WMID     WTOP
+
+An index register holds only 8 bits, so bit 8 goes into the high byte of the address, using self-modifying code:
+
+	ldx WBOT
+	lda B0HI,x	; table page, plus WBOT bit 2
+	sta ADDR0+2
+	lda B0BOT,x	; WBOT bits 0-1, moved to bits 6-7
+	ldx WMID
+	ora B0MID,x	; WMID bits 0-2, moved to bits 3-5
+	ldx WTOP
+	ora B0TOP,x	; WTOP bits 0-2
+	tax
+ADDR0	lda BIT0TAB,x	; 0 or 1
+	ora VAL		; add to cells 1-6
+
+3. What's in BIT0TAB
+
+DASM works out all 512 answers at assembly time. For each index, N counts the 1 bits, including the cell itself (index bit 4, which is WMID bit 1). The cell is alive next if:
+
+N is 3 (a birth, or survival with two neighbours), or
+N is 4 and the cell is already alive (survival with three neighbours).
+
+For example, if WTOP = 110, WMID = 001 and WBOT = 000, there are three live cells and the centre is dead, so a cell is born.
+
+The lookup code takes 38 cycles, not counting building the window.
+
+A fix for your new comments
+
+In HITHREE, some are the wrong way round:
+
+ora LUT6,y adds 2 bits from TOP, and sta ADDR2+2 saves the high byte.
+ora LUT8,y adds 3 bits from TOP, and sta ADDR2+1 saves the low byte.
+
+Could you add your explanation as comments in the life.s file and show me the new version?
+
+I've added the explanation to life.s: the window building above LOADROW, the 9-bit index above the cell 0 code, and the rule above BIT0TAB.
+
+I also corrected the HITHREE comments about the bit counts and high and low bytes. Only comments changed: the old and new versions assemble to identical binaries.
+
+Life
+S
+
+BUF is the buffered row?
+
+It's a buffered column, not a row. It holds 192 screen rows of one byte each (plus one extra entry for the dead row above the screen), so it's 193 bytes, indexed by row + 1.
+
+It keeps the old values of the column to the left. The program works up one column at a time, so by the time it reaches the next column, the screen to the left already holds the new generation.
+
+It's reused as you go. At each row, LOADROW reads the left column's old byte from BUF, then stores the current column's old byte in the same slot, ready for the next column:
+
+	lda BUF,y	; old byte from the left
+	...
+	lda HGR,x	; current byte, not yet updated
+	sta BUF,y	; saved for the next column
+
+So partway up a column, the slots already visited hold the current column, and the rest still hold the one to the left.
+
+Could you give me a comment to add at the start of the LOADROW macro. The comment should start with "; The LOADROW macro " followed by an explanation of what it does.
+
+; The LOADROW macro reads one screen byte from the current column and
+; prepares it for the Life calculation. On entry, Y is the row table
+; index (row + 1, where 0 is the dead row above the screen).
+;
+; It leaves:
+;   TOP  - the byte's 7 cells in bits 0-6, plus the cell to their right
+;          (bit 0 of the next byte) in bit 7
+;   WTOP - bits 0-2 = left byte bit 6, this byte bits 0 and 1
+;   BUF  - this byte's old value, saved for the next column
+;
+; It uses self-modifying code to set the screen addresses, and changes
+; A, X and Y. The argument {1} is a label for the BIT7 lookup, so that
+; its table can be switched to zeros at the right edge of the screen.
+
+Can I add this comment  just before CLRBUF: ; fill the column buffer with zeroes to se up a dead left edge.
+
+Yes, it's accurate. Just fix the typo "se" to "set":
+
+; Fill the column buffer with zeroes to set up a dead left edge.
+	lda #0
+	ldx #ROWS
+CLRBUF	sta BUF,x
+
+I'd put it above lda #0 rather than directly before the CLRBUF label, because the two instructions before the label are part of the job. The existing ; dead left edge comment on that line can then go.
+
+What would be a good comment for the code: sta COL
+        lda #>BIT7
+        sta NB1+2
+        sta NB2+2
+
+; Start at column 0 (A is still zero). Point both right-neighbour
+; lookups at BIT7, as the last column of the previous generation
+; changed them to use DEAD.
+	sta COL
+	lda #>BIT7
+	sta NB1+2
+	sta NB2+2
+
+NB1 is the lookup used for the first row loaded in each column, and NB2 the one used for all the rows after it.
+
+And before COLUMN, is this comment OK: ; Calculate the new cell states for the current column
+
+Yes, that's fine. If you'd like it to show that this is the top of the outer loop:
+
+; Outer loop: calculate the new cell states for column COL (0 to 39),
+; working from the bottom row to the top.
+
+I changed the COLUMN comments to be this:
+COLUMN  ldy COL
+        cpy #COLS-1     ; Are we on the last column?
+        bne NOTLAST     ; No, skip
+        lda #>DEAD      ; Yes, so point NB1/NB2 at a dead column
+        sta NB1+2
+        sta NB2+2
+
+The first two are right. The third needs a small change: DEAD isn't a column, but a table of 256 zeros used in place of BIT7. The program still reads the byte to the right, but whatever it reads, bit 7 comes out as 0.
+
+COLUMN  ldy COL
+        cpy #COLS-1     ; Are we on the last column?
+        bne NOTLAST     ; No, skip
+        lda #>DEAD      ; Yes, so replace the BIT7 table with zeroes,
+        sta NB1+2       ; making the cells to the right dead
+        sta NB2+2
+
+Before NOTLAST, a comment: ; Start at the bottom of this column and work upwards to the top.
+
+That works. Those lines also set up the dead row below the screen, so you could mention it:
+
+; Start at the bottom of this column and work upwards to the top.
+; The row below the screen is dead.
+NOTLAST lda #0
+
+The existing ; dead row below the screen comment on sta BOT already says the second part, so your one line is enough if you keep that.
+
+Is this comment OK:
+; Loop across all the bytes on this row
+;
+ROWLOOP ldy ROW
+
+Not quite: this loop goes up one column, not across a row. Each pass handles one byte and then moves up to the next row. The move to the next column happens at COLDONE.
+
+; Inner loop: work up the current column, one row (byte) at a time,
+; from row 191 down to row 0.
+;
+ROWLOOP ldy ROW
+
+Row 0 is at the top of the screen, so counting down moves upwards.
+
+For the code which looks at the keyboard to see if a key is pressed, can you modify it so that, if the user types a space, the program loops until another key is pressed. And if any other key is pressed, the program returns.
+
+Replace the code from MAIN to rts with this:
+
+MAIN	jsr GENERATE	; Update the screen
+	lda $C000	; Has a key been pressed?
+	bpl MAIN	; No, loop back
+	bit $C010	; Yes, clear the keypress (A is unchanged)
+	cmp #$A0	; Was it a space? (keys have bit 7 set)
+	bne QUIT	; No, quit
+PAUSE	lda $C000	; Yes, wait for another key
+	bpl PAUSE
+	bit $C010	; Clear that keypress too
+	jmp MAIN	; and carry on
+QUIT	lda $C051	; Back to text mode
+	rts
+
+I've assumed that the key you press during a pause only resumes the program, whatever it is. A space is noticed when the current generation finishes, so there can be a delay of up to about 1.9 seconds.
+
+If you'd rather have a non-space key quit from the pause too, replace the last two lines of the pause (bit $C010 and jmp MAIN) with these:
+
+	bit $C010
+	cmp #$A0	; Another space?
+	bne QUIT	; No, quit
+	jmp MAIN	; Yes, carry on
+
+OK, so I now have this code:
+MAIN    jsr GENERATE    ; Update the screen
+        lda $C000       ; Has a key been pressed?
+        bpl MAIN        ; No, loop back
+        bit $C010       ; Yes, clear the keypress (A is unchanged)
+        cmp #$A0        ; Was it a space? (keys have bit 7 set)
+        bne QUIT        ; No, quit
+PAUSE   lda $C000       ; Yes, wait for another key
+        bpl PAUSE
+        bit $C010       ; Clear that keypress too
+        cmp #$A0        ; Another space?
+        bne QUIT        ; No, quit
+        jmp MAIN        ; Yes, carry on
+        jmp MAIN        ; and carry on
+QUIT    lda $C051       ; Back to text mode
+        rts
+
+It works, with one line to remove. The second jmp MAIN (the one commented "and carry on") can never be reached:
+
+PAUSE	lda $C000	; Yes, wait for another key
+	bpl PAUSE
+	bit $C010	; Clear that keypress too
+	cmp #$A0	; Another space?
+	bne QUIT	; No, quit
+	jmp MAIN	; Yes, carry on
+QUIT	lda $C051	; Back to text mode
+	rts
+
+With this version, space pauses, a second space resumes, and any other key quits, whether or not the program is paused.
+
+Thanks. I'm now going to change the filename to life13.s, as this is the 13th version that I have worked on. Back in the 1990s I wrote 12 other versions. The fastest one, life12, could do one hi-res screen in 0.73 seconds, on average. I want to take life13.s and bring in some of the optimisations I used in life12, to make it go faster and call it life14.s. Can I show you the code for life12 and see if you can find any useful optimisations to use?
+
+Yes, please attach it. 0.73 seconds is impressive: in life13.s the two big table lookups alone take about 0.6 seconds, so life12 must be skipping work, doing it more cleverly, or both.
+
+These would help me compare the two fairly:
+
+The source for life12, plus any included files or table generators. Rough or missing comments are fine.
+What you remember about the tricks in it, especially anything that depends on the pattern on screen.
+How you measured 0.73 seconds: which starting pattern, and on real hardware or an emulator? I'd like to time both versions on the same screens.
+Any limits it has, such as a particular machine, memory use that conflicts with DOS 3.3, or edge behaviour that differs from dead edges.
+
+I'll go through it and list each optimisation with a rough estimate of what it would save in life13.s, and whether it fits with the current table design. We can then add them to life14.s one at a time, checking after each that the output is still correct and measuring the speed.
+
+life12
+492 lines
+
+I will attach the life12.s file. I cannot tell you about the lookup tables used, but I think the biggest optimisations were to skip over blank rows and three consecutive blank rows. I measured 0.73 seconds on a real Apple ][e. It has the same dead edge configuration as life13.s.
+
+I have two Apple floppy disk images at the following URLs: they have the source code to all the versions, plus the resulting executables, and possibly the code that generates the tables.
+
+https://minnie.tuhs.org/ftp/pub/apple2/wktimages/White/disk_32a.dsk.gz
+https://minnie.tuhs.org/ftp/pub/apple2/wktimages/White/disk_32b.dsk.gz
+
+I'll try to download the disk images while I go through life12.s.
+
+I couldn't download the disk images, because this session's network settings block minnie.tuhs.org. Could you download both and attach them here? The analysis below comes from life12.s alone.
+
+What makes life12 fast
+
+It works along rows, not down columns. Each new byte's bit 0 is carried straight into bit 7 of its left neighbour, once, and that byte is then reused for three rows.
+Blank skip. If the top, middle and bottom bytes are all zero, it does almost nothing. It only checks whether the byte to the left causes a birth in cell 0.
+Shortcuts for partly blank bytes. If only the middle byte is non-zero, one table lookup gives the six inner cells. If the top or bottom byte is zero, it takes a shorter path.
+A neat cell 0 method. It packs the eight neighbours into one byte and uses the old cell, held in the carry flag, to choose between two 256-byte tables.
+
+This version doesn't seem to skip whole blank rows, only three vertically stacked blank bytes. Another version on the disks may do rows.
+
+How it compares
+
+life13 spends about 252 cycles on every byte, whatever it contains. By my hand count, life12 spends about 75 on a blank one. A large part of the difference is my column-by-column design, which patches screen addresses and fetches neighbouring bytes for every single byte.
+
+Plan for life14
+
+In order, checking and timing after each step:
+
+Switch to row order, with 40-byte row buffers and addresses patched once per row. This is the biggest change, and the others build on it.
+Add the blank skip.
+Add the middle-only shortcut, using one extra 256-byte table.
+Try life12's cell 0 method and keep it if it beats the current 38 cycles plus window building.
+Add blank row skipping, using a flag for each row.
+
+I'd keep your 32K table for the six inner cells. It already does in two lookups what life12 does with partial counts and "kill masks", so those aren't worth bringing over.
+
+I expect this to get much closer to 0.73 seconds and possibly beat it, but we'll only know by measuring. The disk images would let me run life12 and life14 in my emulator on the same starting screens. If you have a particular pattern you used for the 0.73 timing, tell me what it was.
+
+disk_32a
+disk_32b
+
+No I cannot remember what start pattern I used. I would guess an r-pentonimo.  I will attach the two disk images.
+
+I think I've found your benchmark: it's the MOIRE picture on the first disk. Run in my emulator, the last version of life12 averages 0.727 seconds on it.
+
+The 0.73 version is actually LIFE12.2, not the life12.s you attached. The disk's LIFE menu lists 0.73 sec/screen and runs LIFE12.2OBJ.
+
+Emulated seconds per generation at about 1.02 MHz:
+
+Starting screen	LIFE12	LIFE12.2	life13
+MOIRE	not run	0.73	1.90
+R-pentomino (100 generations)	0.54	0.37	1.90
+15% random soup (10 generations)	1.21	1.14	1.90
+50% random soup (10 generations)	1.70	1.62	1.90
+
+What changed in LIFE12.2
+
+The main speedup I can see in its source is that it patches screen addresses into the instructions once per row, replacing the slower (MID),Y addressing. I saw no whole-row skip, only the test for three blank bytes stacked vertically.
+
+So life14 should start by combining that row-by-row structure and blank skip with your 32K table. Your table should help most on busy screens, and the skip on empty ones.
+
+A possible bug in your old code
+
+On the R-pentomino, the first five generations of both versions matched a reference Life program. On some random soups, a few cells away from the edges came out differently. I haven't tracked down whether that's a bug in life12 or in how I set it up, so we shouldn't treat its output as the reference.
+
+Shall I write the first step of life14.s: row order, per-row address patching and the blank skip? I'd check it against the reference and time it on these same four screens.
+
+Yes please, write the first step of life14.s.
+
+Writing the Game of Life assembly, adapting the commented version.
+
+Designing the screen buffer update for the life game.
+
+Working out the cell-edge lookup tables.
+
+Planning the edge columns of the screen update.
+
+Checking the assembler labels in the listing.
+
+Matching the labels in the assembler source.
+
+I've written the first step of life14.s. In the emulator it matched the reference Life program with no errors on every screen I checked, including all edges.
+
+Starting screen	life13	life14	LIFE12.2
+MOIRE	1.90	0.84	0.73
+R-pentomino	1.90	0.48	0.37
+15% random soup	1.90	1.27	1.14
+50% random soup	1.90	1.63	1.62
+
+Times are seconds per generation. You're more than twice as fast on MOIRE, but not yet past your old code.
+
+What's in it
+
+Rows are processed top to bottom and right to left, with screen addresses patched once per row.
+Blank stacks of three bytes are skipped.
+I also brought forward life12's cell 0 method, because it suits row order better than the old windows.
+
+Your big table and tables.s work unchanged, and you load it the same way as before, using LIFE14.
+
+Timing it on your own screen
+
+CALL 2048 clears the screen and draws the R-pentomino. To run a picture you've already loaded, use CALL 2057, which skips that step:
+
+BLOAD MOIRE,A$2000
+CALL 2057
+
+This assumes LIFE14 and both tables are already loaded, and that you've copied MOIRE to your disk.
+
+Next steps
+
+Middle-only shortcut: when the top and bottom bytes are zero, one small table gives the six inner cells. This should help on sparse patterns.
+Blank row skip: even an empty screen currently takes 0.47 seconds, so this should be a big gain for the R-pentomino.
+
+I'd do the blank row skip first. Would you like me to go ahead with it?
+
+Life14
+S
+
+Yes please do the blank row skip.
+
+I've added the blank row skip to life14.s. It matched the reference Life program on all the test screens, after I fixed one bug the tests caught: a missing lda #0 that made a corner cell die.
+
+Starting screen	Before	With row skip	LIFE12.2
+Empty screen	0.47	0.09	not timed
+R-pentomino	0.48	0.13	0.37
+2% random soup	0.52	0.23	0.40
+MOIRE	0.84	0.88	0.73
+15% random soup	1.27	1.29	1.14
+50% random soup	1.63	1.65	1.62
+
+Times are in seconds per generation. The 2% soup figures are averaged over different numbers of generations, so compare those only roughly. The R-pentomino time covers its first 100 generations, and will rise as the pattern spreads.
+
+How it works
+
+Each row is checked for live cells before it's read ahead. If the rows above, at and below the current one are all blank, nothing can change, so the program moves straight on.
+
+Busy screens are slightly slower because of that check. Loading and running it is the same as before.
+
+Next step
+
+To beat 0.73 on MOIRE, the work has to come off the busy bytes. I'd try the middle-only shortcut next, then count cycles in the inner loop for savings. For example, TOP, MID and BOT are stored in zero page and then loaded again, and some of that could probably go.
+
+Life14
+S
+
+yes please do that.
+
+I've updated life14.s with both changes, and it matched the reference Life program on all the test screens.
+
+Starting screen	Before	Now	LIFE12.2
+MOIRE	0.88	0.85	0.73
+R-pentomino	0.13	0.13	0.37
+15% random soup	1.29	1.20	1.14
+50% random soup	1.65	1.52	1.62
+
+Times are in seconds per generation.
+
+What changed
+
+When only the middle byte has live cells, a new MIDONLY table gives cells 1 to 6.
+Y now holds the column throughout, so it no longer has to be saved and reloaded.
+TOP and BOT are read straight from the row buffers instead of being copied to zero page.
+LUT1 is replaced by and #$1F. Your table files can stay as they are.
+
+Why MOIRE barely moved
+
+I counted the bytes on its starting screen:
+
+Three stacked bytes	Share
+All blank	73%
+Middle only	1%
+One of top or bottom blank	18%
+All non-zero	9%
+
+The new shortcut hardly ever applies there. The inner loop savings helped on busy screens, so life14 now beats LIFE12.2 on the 50% soup.
+
+What to try next
+
+With nearly three quarters of MOIRE blank, the blank path is the place to look. By my count it takes about 60 cycles per byte, much of it reading ahead and checking for a birth from the left. A tight loop that runs through consecutive blank bytes could cut that noticeably. I expect that would narrow the gap to 0.73, though I can't say yet whether it would close it.
+
+Life14
+S
+
+Try it and see if it helps.
+
+It helped: MOIRE is down from 0.85 to 0.745 seconds, about 2% behind LIFE12.2 at 0.73. It still matched the reference Life program on all the test screens, including new ones aimed at the ends of blank runs.
+
+Starting screen	Before	Now	LIFE12.2
+MOIRE	0.85	0.745	0.73
+R-pentomino	0.13	0.12	0.37
+2% random soup	0.22	0.20	0.40
+15% random soup	1.20	1.19	1.14
+50% random soup	1.52	1.54	1.62
+
+How the new loop works
+
+Inside a run of blank columns, if the byte being read ahead is also zero and there's no bit to carry into it, the row buffer is already correct. So the program just steps to the next column, at about 25 cycles per byte instead of 60. The check for a birth from the left is done once, where the run ends.
+
+Watch the memory
+
+The program now ends at $1E7A, leaving only 390 bytes before the screen at $2000. Further unrolling would have to fit in that space. The unused LUT1 table would free another 256 bytes if you remove it from tables.s and adjust the alignment.
+
+If you want to close the last gap
+
+The read-ahead for non-zero bytes and the cell 0 code are where I'd look next. This is also a good point to run it on LinApple and time MOIRE yourself, to check that the emulated figures hold up there.
+
+Life14
+S
+
+I ran it on Linapple and the figures look the same. Please do as you suggest to close the last gap. Also, consider if there are any 65C02 instructions that might be helpful. I don't think the Dasm assembler can do 65c02 instructions. If you think 65c02 instructions could help, then I will install the cc65 assembler.
+
+I'll profile where the time goes on MOIRE first, then make changes.
+
+The gap is closed: life14 now runs MOIRE in 0.722 seconds, against 0.727 for LIFE12.2. That's effectively level, and just ahead. It still matched the reference Life program on all the test screens.
+
+Starting screen	Before	Now	LIFE12.2
+MOIRE	0.745	0.722	0.727
+R-pentomino	0.119	0.117	0.37
+15% random soup	1.19	1.17	1.14
+50% random soup	1.54	1.51	1.62
+
+Where the time was going
+
+Profiling showed that patching screen addresses took about 0.07 seconds per generation. Each address half is now loaded once per row and stored into every instruction that needs it. This mattered more than the read-ahead or cell 0 code I had suggested looking at. The program is also smaller, ending at $1D7A.
+
+65C02: don't bother with cc65
+
+You're right about DASM: the copy I have rejects processor 65c02. But I don't see a worthwhile gain from the new instructions here:
+
+STZ would only help in setup code, which hardly affects the time.
+BRA is no faster than the always-taken branches already there.
+PHX and PHY aren't needed, as the loops don't save registers on the stack.
+(zp) addressing would be slower than the patched absolute addresses.
+
+Using them would also stop the program running on a II+ or an unenhanced IIe, which have the original 6502.
+
+The one screen where LIFE12.2 still wins in these tests is the 15% soup, by about 0.03 seconds. Since you've confirmed the timings on LinApple, this seems a good version to save as your working life14.s before trying anything more.
+
+Life14
+S
+
+I can't think of any other optimisations to make. Can you think of anything?
+
+Yes, one bigger idea and a few small ones. I haven't tried any of these.
+
+The bigger one: skip what didn't change
+
+If a row and the rows above and below it didn't change in the last generation, that row can't change in this one. So you could keep a "changed" flag for each row and skip the quiet ones, even when they're full of live cells.
+
+Where it helps: screens that have settled into still lifes. A random soup gets more like that the longer it runs.
+Where it doesn't: very active screens, which would get slightly slower because every busy byte has to compare its new value with the old one.
+The catch: one blinker keeps three rows awake. Tracking smaller blocks, say eight byte columns wide, would do better but cost more bookkeeping.
+
+Smaller ones
+
+Unroll the column loop by two. This saves a little loop overhead, probably only a percent or two. You have 646 bytes free below the screen.
+Run the inner loop from zero page. Each patching store saves a cycle, but I estimate under 0.01 seconds on MOIRE, and free zero page is scarce.
+Use $9000–$95FF. This adds no speed itself, but it's about 1.5K free under DOS 3.3, if you run short of room for unrolling or tables.
+
+For MOIRE, I think you're close to the limit of this design, short of a few percent. The changed-row flags are the only idea here that I'd expect to make a large difference, and only on some patterns.
+
+If your aim is long-running patterns, it's worth a try. I'd first run a soup for a few hundred generations in the emulator and count how many rows are really unchanged, which tells us the possible gain before writing any 6502 code. If your aim was to beat life12, you've done that on MOIRE, and this is a good place to stop.
+
+I like the idea of skipping what didn't change. Let's freeze life14.s where it is, and make the next version with your suggestions life15.s. That way, I can use life14 where it is better and life15 where it is better.
+
+Choosing which changes to implement.
+
+I'll first measure how much could be skipped, then decide how finely to track changes.
+
+I measured how much could be skipped before writing life15.s, and the gain looks much smaller than I suggested. I haven't written it yet, and life14.s is unchanged.
+
+I ran the reference Life program for up to 1,000 generations. This shows the share of non-blank bytes that could be skipped, depending on how finely changes are tracked (rows high by bytes wide):
+
+Screen, generation	Each byte (1×1)	8×1 blocks	Whole rows
+MOIRE, 100	37%	15%	almost none
+MOIRE, 1000	54%	30%	very few
+15% soup, 100	18%	4%	almost none
+15% soup, 1000	69%	34%	very few
+Whole-row flags, my main suggestion, won't work. Almost every non-blank row has something moving nearby.
+A flag for each byte skips the most, but needs about 7.5K for a simple version, which we don't have free. Packing the flags into bits would cost more time.
+8×1 blocks would fit at $9000. By my rough hand estimate, they'd gain 0 to 5% on settled screens, and be slower than life14 in the early generations, because of the tracking.
+
+A skipped byte still isn't free, because its row buffers have to be kept up to date. That's a large part of why the savings are small.
+
+I suggest stopping at life14. The other small ideas, such as unrolling, are only worth a percent or two.
+
+If you'd still like life15 as an experiment, I'll build the 8×1 version and time it against life14 over several hundred generations. It could win on long-settled screens, but I wouldn't expect much. Would you like me to go ahead?
+
+Over 90% of your 5-hour limit used · Resets at 3:00 PMUpgrade
+
+No, let's stop here. Thanks.
+
+You're welcome, it was a fun one. life14.s is a good place to finish: it runs MOIRE slightly faster than LIFE12.2 in the emulator, on your 14th version, some decades after the first 12.
+
+Happy New Year!
