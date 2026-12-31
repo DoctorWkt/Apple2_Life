@@ -76,7 +76,7 @@ to `lda ADDR,Y` and do some self-modifying code.
 That retrieves a byte, so I could even store this in the byte:
 
 ```
-  0YYY XXX0`
+  0YYY XXX0
 ```
 
 where YYY is the same as XXX. That way, we could apply
@@ -151,7 +151,7 @@ i.e. shift `T2 T1 T0`
 
 I've got a Perl script to build the LUT123 tables
 and the big LUT. I've got the above code in an asm
-file which damn can assemble, along with the LUT tables.
+file which Dasm can assemble, along with the LUT tables.
 
 I just noticed I'd gotten the Life rules wrong:
 neighbours does _not_ include the cell itself!
